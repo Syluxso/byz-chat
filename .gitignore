@@ -1,0 +1,6 @@
+/byz-chat
+/byz-chat.exe
+*.exe
+*.test
+.idea/
+.vscode/
