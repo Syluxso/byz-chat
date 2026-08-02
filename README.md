@@ -20,6 +20,8 @@ Conversation orchestrator for the Byzantine platform. Owns persisted conversatio
 | `GET`/`POST` | `/api/v1/chat/ping` | JWT | Tiny Grok smoke test |
 | `GET`/`POST` | `/api/v1/admin/chat-config` | JWT | List / upsert provider configs |
 | `DELETE` | `/api/v1/admin/chat-config/{id}` | JWT | Delete config |
+| `GET` | `/api/v1/admin/db/tables` | JWT | List `chat` schema tables |
+| `GET` | `/api/v1/admin/db/tables/{table}` | JWT | Page table rows (`page`, `size`) |
 | `GET` | `/api/v1/admin/logs` | JWT | In-memory log tail |
 | `GET` | `/actuator/health` | public | UP when DB reachable |
 | `GET` | `/healthz` | public | Process up |

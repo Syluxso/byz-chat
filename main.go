@@ -98,6 +98,8 @@ func main() {
 	mux.HandleFunc("/api/v1/chat/ping", withCORS(withJWT(jwks, a.handlePing)))
 	mux.HandleFunc("/api/v1/admin/chat-config", withCORS(withJWT(jwks, a.handleChatConfigCollection)))
 	mux.HandleFunc("/api/v1/admin/chat-config/", withCORS(withJWT(jwks, a.handleChatConfigItem)))
+	mux.HandleFunc("/api/v1/admin/db", withCORS(withJWT(jwks, a.handleAdminDB)))
+	mux.HandleFunc("/api/v1/admin/db/", withCORS(withJWT(jwks, a.handleAdminDB)))
 
 	mux.HandleFunc("/api/v1/admin/logs", withCORS(withJWT(jwks, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
