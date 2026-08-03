@@ -38,14 +38,30 @@ type ConversationCreatedEvent struct {
 	Status         string  `json:"status"`
 }
 
-type KafkaPublisher struct {
-	client            *kgo.Client
-	turnsTopic        string
-	conversationsTopic string
-	enabled           bool
+type RunRequestedEvent struct {
+	EventID        string  `json:"eventId"`
+	Type           string  `json:"type"`
+	OccurredAt     string  `json:"occurredAt"`
+	OrganizationID string  `json:"organizationId"`
+	TenantID       *string `json:"tenantId"`
+	UserID         string  `json:"userId"`
+	ConversationID string  `json:"conversationId"`
+	RunID          string  `json:"runId"`
+	UserTurnID     *string `json:"userTurnId,omitempty"`
+	Source         string  `json:"source"`
+	Profile        string  `json:"profile"`
+	MaxSteps       int     `json:"maxSteps"`
 }
 
-func NewKafkaPublisher(brokers []string, enabled bool, turnsTopic, conversationsTopic string) (*KafkaPublisher, error) {
+type KafkaPublisher struct {
+	client             *kgo.Client
+	turnsTopic         string
+	conversationsTopic string
+	runsTopic          string
+	enabled            bool
+}
+
+func NewKafkaPublisher(brokers []string, enabled bool, turnsTopic, conversationsTopic, runsTopic string) (*KafkaPublisher, error) {
 	if !enabled {
 		return &KafkaPublisher{enabled: false}, nil
 	}
@@ -54,6 +70,9 @@ func NewKafkaPublisher(brokers []string, enabled bool, turnsTopic, conversations
 	}
 	if conversationsTopic == "" {
 		conversationsTopic = "byz.chat.conversation"
+	}
+	if runsTopic == "" {
+		runsTopic = "byz.chat.run"
 	}
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
@@ -70,6 +89,7 @@ func NewKafkaPublisher(brokers []string, enabled bool, turnsTopic, conversations
 		client:             client,
 		turnsTopic:         turnsTopic,
 		conversationsTopic: conversationsTopic,
+		runsTopic:          runsTopic,
 		enabled:            true,
 	}, nil
 }
@@ -108,6 +128,27 @@ func (p *KafkaPublisher) PublishTurn(ev TurnCreatedEvent) {
 // PublishConversationCreated emits conversation.created after DB insert.
 func (p *KafkaPublisher) PublishConversationCreated(ev ConversationCreatedEvent) {
 	p.produce(p.conversationsTopic, ev.ConversationID, ev)
+}
+
+func (p *KafkaPublisher) PublishRunRequested(ev RunRequestedEvent) {
+	p.produce(p.runsTopic, ev.ConversationID, ev)
+}
+
+func runRequestedEvent(run Run) RunRequestedEvent {
+	return RunRequestedEvent{
+		EventID:        uuid.NewString(),
+		Type:           "run.requested",
+		OccurredAt:     run.CreatedAt.UTC().Format(time.RFC3339Nano),
+		OrganizationID: run.OrganizationID,
+		TenantID:       run.TenantID,
+		UserID:         run.UserID,
+		ConversationID: run.ConversationID,
+		RunID:          run.ID,
+		UserTurnID:     run.UserTurnID,
+		Source:         run.Source,
+		Profile:        run.Profile,
+		MaxSteps:       run.MaxSteps,
+	}
 }
 
 func turnEvent(conv Conversation, turn Turn) TurnCreatedEvent {

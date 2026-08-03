@@ -36,6 +36,7 @@ func main() {
 	kafkaBootstrap := env("KAFKA_BOOTSTRAP", "localhost:9092")
 	kafkaTurnsTopic := env("KAFKA_TOPIC_TURNS", "byz.chat.turn")
 	kafkaConversationsTopic := env("KAFKA_TOPIC_CONVERSATIONS", "byz.chat.conversation")
+	kafkaRunsTopic := env("KAFKA_TOPIC_RUNS", "byz.chat.run")
 
 	enc, err := NewCredentialEncryption(encKey)
 	if err != nil {
@@ -51,7 +52,7 @@ func main() {
 	}
 	defer store.Close()
 
-	kafka, err := NewKafkaPublisher(splitCSV(kafkaBootstrap), kafkaEnabled, kafkaTurnsTopic, kafkaConversationsTopic)
+	kafka, err := NewKafkaPublisher(splitCSV(kafkaBootstrap), kafkaEnabled, kafkaTurnsTopic, kafkaConversationsTopic, kafkaRunsTopic)
 	if err != nil {
 		log.Fatalf("kafka: %v", err)
 	}
@@ -119,8 +120,8 @@ func main() {
 	addr := bind + ":" + port
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
-		log.Printf("byz-chat listening on http://%s kafka=%v turns=%s conversations=%s envFallback=%v",
-			addr, kafkaEnabled, kafkaTurnsTopic, kafkaConversationsTopic, strings.TrimSpace(a.envAPIKey) != "")
+		log.Printf("byz-chat listening on http://%s kafka=%v turns=%s conversations=%s runs=%s envFallback=%v",
+			addr, kafkaEnabled, kafkaTurnsTopic, kafkaConversationsTopic, kafkaRunsTopic, strings.TrimSpace(a.envAPIKey) != "")
 		logs.Add("INFO", "byz-chat", "listening on "+addr, nil)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http: %v", err)
@@ -221,6 +222,18 @@ func (a *app) handleConversationItem(w http.ResponseWriter, r *http.Request) {
 		a.handleAppendTurn(w, r, id, claims, userID)
 		return
 	}
+	if len(parts) == 2 && parts[1] == "events" {
+		a.handleConversationEvents(w, r, id, claims, userID)
+		return
+	}
+	if len(parts) == 4 && parts[1] == "runs" && parts[3] == "cancel" {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		a.handleCancelRun(w, r, id, parts[2], claims, userID)
+		return
+	}
 	writeProblem(w, http.StatusNotFound, "Not Found", "unknown path")
 }
 
@@ -238,12 +251,6 @@ func (a *app) handleAppendTurn(w http.ResponseWriter, r *http.Request, conversat
 		return
 	}
 
-	grok, err := a.resolveClient(r)
-	if err != nil {
-		writeProblem(w, http.StatusServiceUnavailable, "Service Unavailable", err.Error())
-		return
-	}
-
 	userTurn, conv, err := a.store.AppendTurn(r.Context(), conversationID, claims.OrganizationID, userID, "user", content, nil)
 	if err != nil {
 		if errors.Is(err, errNotFound) {
@@ -254,64 +261,47 @@ func (a *app) handleAppendTurn(w http.ResponseWriter, r *http.Request, conversat
 		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to store user turn")
 		return
 	}
-	a.store.MaybeSetTitleFromFirstMessage(r.Context(), conversationID, content)
 	a.kafka.PublishTurn(turnEvent(conv, userTurn))
 
-	msgs, err := a.store.LoadWindowMessages(r.Context(), conversationID)
+	run, err := a.store.CreateRun(r.Context(), conversationID, claims.OrganizationID, claims.TenantID, userID, userTurn.ID, "chat", "chat-assistant", 8)
 	if err != nil {
-		log.Printf("load window: %v", err)
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to load conversation window")
+		log.Printf("create run: %v", err)
+		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to enqueue run")
 		return
 	}
+	a.kafka.PublishRunRequested(runRequestedEvent(run))
 
-	ctx, cancel := context.WithTimeout(r.Context(), 100*time.Second)
-	defer cancel()
-	out, err := grok.Chat(ctx, msgs)
-	if err != nil {
-		// Client abort / disconnect: persist a cancelled assistant stub so history stays consistent.
-		if errors.Is(err, context.Canceled) || (errors.Is(err, context.DeadlineExceeded) && r.Context().Err() != nil) {
-			writeCtx, writeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer writeCancel()
-			cancelled := "[Response cancelled]"
-			assistantTurn, conv, aerr := a.store.AppendTurn(writeCtx, conversationID, claims.OrganizationID, userID, "assistant", cancelled, nil)
-			if aerr != nil {
-				log.Printf("append cancelled assistant turn: %v", aerr)
-				writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to store cancelled turn")
-				return
-			}
-			a.kafka.PublishTurn(turnEvent(conv, assistantTurn))
-			writeJSON(w, http.StatusOK, map[string]any{
-				"userTurn":      userTurn,
-				"assistantTurn": assistantTurn,
-				"model":         "",
-				"cancelled":     true,
-			})
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"userTurn": userTurn,
+		"run":      run,
+		"status":   "pending",
+	})
+}
+
+func (a *app) handleCancelRun(w http.ResponseWriter, r *http.Request, conversationID, runID string, claims TokenClaims, userID string) {
+	if _, err := a.store.getConversationOwned(r.Context(), conversationID, claims.OrganizationID, userID); err != nil {
+		if errors.Is(err, errNotFound) {
+			writeProblem(w, http.StatusNotFound, "Not Found", "conversation not found")
 			return
 		}
-		log.Printf("grok chat: %v", err)
-		writeProblem(w, http.StatusBadGateway, "Bad Gateway", err.Error())
+		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to load conversation")
 		return
 	}
-
-	assistantContent := strings.TrimSpace(out.Message.Content)
-	if assistantContent == "" {
-		assistantContent = "(empty response)"
-	}
-	model := out.Model
-	assistantTurn, conv, err := a.store.AppendTurn(r.Context(), conversationID, claims.OrganizationID, userID, "assistant", assistantContent, &model)
+	run, err := a.store.CancelRun(r.Context(), runID, claims.OrganizationID, userID)
 	if err != nil {
-		log.Printf("append assistant turn: %v", err)
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to store assistant turn")
+		if errors.Is(err, errNotFound) {
+			writeProblem(w, http.StatusNotFound, "Not Found", "run not found")
+			return
+		}
+		log.Printf("cancel run: %v", err)
+		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to cancel run")
 		return
 	}
-	a.kafka.PublishTurn(turnEvent(conv, assistantTurn))
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"userTurn":      userTurn,
-		"assistantTurn": assistantTurn,
-		"model":         model,
-		"cancelled":     false,
-	})
+	if run.ConversationID != conversationID {
+		writeProblem(w, http.StatusNotFound, "Not Found", "run not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, run)
 }
 
 func (a *app) handlePing(w http.ResponseWriter, r *http.Request) {

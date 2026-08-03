@@ -192,7 +192,10 @@ ALTER TABLE chat.conversations
 ALTER TABLE chat.turns
     ADD COLUMN IF NOT EXISTS token_estimate INT NOT NULL DEFAULT 0;
 `)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.migrateRuns(ctx)
 }
 
 // --- provider config (moved from byz-rag) ---
@@ -686,19 +689,4 @@ LIMIT $3`
 		return nil, err
 	}
 	return msgs, nil
-}
-
-func (s *Store) MaybeSetTitleFromFirstMessage(ctx context.Context, conversationID, content string) {
-	title := strings.TrimSpace(content)
-	if title == "" {
-		return
-	}
-	if len(title) > 80 {
-		title = title[:80] + "…"
-	}
-	_, _ = s.db.ExecContext(ctx, `
-UPDATE chat.conversations
-SET title = $2, updated_at = now()
-WHERE id = $1::uuid AND title IN ('', 'New conversation')`,
-		conversationID, title)
 }
