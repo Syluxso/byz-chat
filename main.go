@@ -34,7 +34,8 @@ func main() {
 	encKey := env("ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	kafkaEnabled := envBool("KAFKA_ENABLED", true)
 	kafkaBootstrap := env("KAFKA_BOOTSTRAP", "localhost:9092")
-	kafkaTopic := env("KAFKA_TOPIC_TURNS", "byz.chat.turn")
+	kafkaTurnsTopic := env("KAFKA_TOPIC_TURNS", "byz.chat.turn")
+	kafkaConversationsTopic := env("KAFKA_TOPIC_CONVERSATIONS", "byz.chat.conversation")
 
 	enc, err := NewCredentialEncryption(encKey)
 	if err != nil {
@@ -50,7 +51,7 @@ func main() {
 	}
 	defer store.Close()
 
-	kafka, err := NewKafkaPublisher(splitCSV(kafkaBootstrap), kafkaEnabled, kafkaTopic)
+	kafka, err := NewKafkaPublisher(splitCSV(kafkaBootstrap), kafkaEnabled, kafkaTurnsTopic, kafkaConversationsTopic)
 	if err != nil {
 		log.Fatalf("kafka: %v", err)
 	}
@@ -118,8 +119,8 @@ func main() {
 	addr := bind + ":" + port
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
-		log.Printf("byz-chat listening on http://%s kafka=%v topic=%s envFallback=%v",
-			addr, kafkaEnabled, kafkaTopic, strings.TrimSpace(a.envAPIKey) != "")
+		log.Printf("byz-chat listening on http://%s kafka=%v turns=%s conversations=%s envFallback=%v",
+			addr, kafkaEnabled, kafkaTurnsTopic, kafkaConversationsTopic, strings.TrimSpace(a.envAPIKey) != "")
 		logs.Add("INFO", "byz-chat", "listening on "+addr, nil)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http: %v", err)
@@ -167,6 +168,7 @@ func (a *app) handleConversations(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to create conversation")
 			return
 		}
+		a.kafka.PublishConversationCreated(conversationCreatedEvent(c))
 		writeJSON(w, http.StatusCreated, c)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -266,6 +268,26 @@ func (a *app) handleAppendTurn(w http.ResponseWriter, r *http.Request, conversat
 	defer cancel()
 	out, err := grok.Chat(ctx, msgs)
 	if err != nil {
+		// Client abort / disconnect: persist a cancelled assistant stub so history stays consistent.
+		if errors.Is(err, context.Canceled) || (errors.Is(err, context.DeadlineExceeded) && r.Context().Err() != nil) {
+			writeCtx, writeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer writeCancel()
+			cancelled := "[Response cancelled]"
+			assistantTurn, conv, aerr := a.store.AppendTurn(writeCtx, conversationID, claims.OrganizationID, userID, "assistant", cancelled, nil)
+			if aerr != nil {
+				log.Printf("append cancelled assistant turn: %v", aerr)
+				writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to store cancelled turn")
+				return
+			}
+			a.kafka.PublishTurn(turnEvent(conv, assistantTurn))
+			writeJSON(w, http.StatusOK, map[string]any{
+				"userTurn":      userTurn,
+				"assistantTurn": assistantTurn,
+				"model":         "",
+				"cancelled":     true,
+			})
+			return
+		}
 		log.Printf("grok chat: %v", err)
 		writeProblem(w, http.StatusBadGateway, "Bad Gateway", err.Error())
 		return
@@ -288,6 +310,7 @@ func (a *app) handleAppendTurn(w http.ResponseWriter, r *http.Request, conversat
 		"userTurn":      userTurn,
 		"assistantTurn": assistantTurn,
 		"model":         model,
+		"cancelled":     false,
 	})
 }
 

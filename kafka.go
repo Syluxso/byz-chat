@@ -6,6 +6,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -22,20 +23,37 @@ type TurnCreatedEvent struct {
 	Role           string  `json:"role"`
 	Content        string  `json:"content"`
 	Model          *string `json:"model"`
+	TokenEstimate  int     `json:"tokenEstimate"`
+}
+
+type ConversationCreatedEvent struct {
+	EventID        string  `json:"eventId"`
+	Type           string  `json:"type"`
+	OccurredAt     string  `json:"occurredAt"`
+	OrganizationID string  `json:"organizationId"`
+	TenantID       *string `json:"tenantId"`
+	UserID         string  `json:"userId"`
+	ConversationID string  `json:"conversationId"`
+	Title          string  `json:"title"`
+	Status         string  `json:"status"`
 }
 
 type KafkaPublisher struct {
-	client  *kgo.Client
-	topic   string
-	enabled bool
+	client            *kgo.Client
+	turnsTopic        string
+	conversationsTopic string
+	enabled           bool
 }
 
-func NewKafkaPublisher(brokers []string, enabled bool, topic string) (*KafkaPublisher, error) {
+func NewKafkaPublisher(brokers []string, enabled bool, turnsTopic, conversationsTopic string) (*KafkaPublisher, error) {
 	if !enabled {
 		return &KafkaPublisher{enabled: false}, nil
 	}
-	if topic == "" {
-		topic = "byz.chat.turn"
+	if turnsTopic == "" {
+		turnsTopic = "byz.chat.turn"
+	}
+	if conversationsTopic == "" {
+		conversationsTopic = "byz.chat.conversation"
 	}
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
@@ -48,7 +66,12 @@ func NewKafkaPublisher(brokers []string, enabled bool, topic string) (*KafkaPubl
 	if err != nil {
 		return nil, err
 	}
-	return &KafkaPublisher{client: client, topic: topic, enabled: true}, nil
+	return &KafkaPublisher{
+		client:             client,
+		turnsTopic:         turnsTopic,
+		conversationsTopic: conversationsTopic,
+		enabled:            true,
+	}, nil
 }
 
 func (p *KafkaPublisher) Close() {
@@ -57,27 +80,34 @@ func (p *KafkaPublisher) Close() {
 	}
 }
 
-// PublishTurn sync-produces with a 2s timeout; logs and continues on failure.
-func (p *KafkaPublisher) PublishTurn(ev TurnCreatedEvent) {
+func (p *KafkaPublisher) produce(topic, key string, value any) {
 	if p == nil || !p.enabled || p.client == nil {
 		return
 	}
-	b, err := json.Marshal(ev)
+	b, err := json.Marshal(value)
 	if err != nil {
-		log.Printf("kafka marshal turn: %v", err)
+		log.Printf("kafka marshal %s: %v", topic, err)
 		return
 	}
-	key := ev.ConversationID
 	if key == "" {
-		key = ev.EventID
+		key = uuid.NewString()
 	}
-	rec := &kgo.Record{Topic: p.topic, Key: []byte(key), Value: b}
+	rec := &kgo.Record{Topic: topic, Key: []byte(key), Value: b}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	results := p.client.ProduceSync(ctx, rec)
-	if err := results.FirstErr(); err != nil {
-		log.Printf("kafka produce %s: %v", p.topic, err)
+	if err := p.client.ProduceSync(ctx, rec).FirstErr(); err != nil {
+		log.Printf("kafka produce %s: %v", topic, err)
 	}
+}
+
+// PublishTurn sync-produces with a 2s timeout; logs and continues on failure.
+func (p *KafkaPublisher) PublishTurn(ev TurnCreatedEvent) {
+	p.produce(p.turnsTopic, ev.ConversationID, ev)
+}
+
+// PublishConversationCreated emits conversation.created after DB insert.
+func (p *KafkaPublisher) PublishConversationCreated(ev ConversationCreatedEvent) {
+	p.produce(p.conversationsTopic, ev.ConversationID, ev)
 }
 
 func turnEvent(conv Conversation, turn Turn) TurnCreatedEvent {
@@ -94,5 +124,20 @@ func turnEvent(conv Conversation, turn Turn) TurnCreatedEvent {
 		Role:           turn.Role,
 		Content:        turn.Content,
 		Model:          turn.Model,
+		TokenEstimate:  turn.TokenEstimate,
+	}
+}
+
+func conversationCreatedEvent(c Conversation) ConversationCreatedEvent {
+	return ConversationCreatedEvent{
+		EventID:        uuid.NewString(),
+		Type:           "conversation.created",
+		OccurredAt:     c.CreatedAt.UTC().Format(time.RFC3339Nano),
+		OrganizationID: c.OrganizationID,
+		TenantID:       c.TenantID,
+		UserID:         c.UserID,
+		ConversationID: c.ID,
+		Title:          c.Title,
+		Status:         c.Status,
 	}
 }

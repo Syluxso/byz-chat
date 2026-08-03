@@ -54,14 +54,15 @@ type ResolvedChatCreds struct {
 }
 
 type Conversation struct {
-	ID             string    `json:"id"`
-	OrganizationID string    `json:"organizationId"`
-	TenantID       *string   `json:"tenantId,omitempty"`
-	UserID         string    `json:"userId"`
-	Title          string    `json:"title"`
-	Status         string    `json:"status"`
-	CreatedAt      time.Time `json:"createdAt"`
-	UpdatedAt      time.Time `json:"updatedAt"`
+	ID              string    `json:"id"`
+	OrganizationID  string    `json:"organizationId"`
+	TenantID        *string   `json:"tenantId,omitempty"`
+	UserID          string    `json:"userId"`
+	Title           string    `json:"title"`
+	Status          string    `json:"status"`
+	ActiveContextID *string   `json:"activeContextId,omitempty"`
+	CreatedAt       time.Time `json:"createdAt"`
+	UpdatedAt       time.Time `json:"updatedAt"`
 }
 
 type Turn struct {
@@ -71,13 +72,27 @@ type Turn struct {
 	Role           string    `json:"role"`
 	Content        string    `json:"content"`
 	Model          *string   `json:"model,omitempty"`
+	TokenEstimate  int       `json:"tokenEstimate"`
 	EventID        string    `json:"eventId"`
 	CreatedAt      time.Time `json:"createdAt"`
 }
 
+type ContextSnapshot struct {
+	ID               string    `json:"id"`
+	ConversationID   string    `json:"conversationId"`
+	Version          int       `json:"version"`
+	SummaryText      string    `json:"summaryText"`
+	CoversThroughSeq int       `json:"coversThroughSeq"`
+	TokenEstimate    int       `json:"tokenEstimate"`
+	Model            *string   `json:"model,omitempty"`
+	EventID          string    `json:"eventId"`
+	CreatedAt        time.Time `json:"createdAt"`
+}
+
 type ConversationDetail struct {
 	Conversation
-	Turns []Turn `json:"turns"`
+	ActiveContext *ContextSnapshot `json:"activeContext,omitempty"`
+	Turns         []Turn           `json:"turns"`
 }
 
 type Store struct {
@@ -157,6 +172,25 @@ CREATE TABLE IF NOT EXISTS chat.turns (
     UNIQUE (conversation_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_chat_turns_conv ON chat.turns(conversation_id, seq);
+
+CREATE TABLE IF NOT EXISTS chat.contexts (
+    id                  UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    conversation_id     UUID         NOT NULL REFERENCES chat.conversations(id) ON DELETE CASCADE,
+    version             INT          NOT NULL,
+    summary_text        TEXT         NOT NULL,
+    covers_through_seq  INT          NOT NULL,
+    token_estimate      INT          NOT NULL DEFAULT 0,
+    model               TEXT         NULL,
+    event_id            UUID         NOT NULL UNIQUE,
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    UNIQUE (conversation_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_contexts_conv ON chat.contexts(conversation_id, version DESC);
+
+ALTER TABLE chat.conversations
+    ADD COLUMN IF NOT EXISTS active_context_id UUID NULL REFERENCES chat.contexts(id) ON DELETE SET NULL;
+ALTER TABLE chat.turns
+    ADD COLUMN IF NOT EXISTS token_estimate INT NOT NULL DEFAULT 0;
 `)
 	return err
 }
@@ -371,9 +405,7 @@ func (s *Store) CreateConversation(ctx context.Context, orgID, tenantID, userID,
 	if title == "" {
 		title = "New conversation"
 	}
-	var c Conversation
-	var tenant sql.NullString
-	err := s.db.QueryRowContext(ctx, `
+	row := s.db.QueryRowContext(ctx, `
 INSERT INTO chat.conversations (organization_id, tenant_id, user_id, title)
 VALUES (
   $1::uuid,
@@ -381,22 +413,15 @@ VALUES (
   $3::uuid,
   $4
 )
-RETURNING id::text, organization_id::text, tenant_id::text, user_id::text, title, status, created_at, updated_at`,
+RETURNING id::text, organization_id::text, tenant_id::text, user_id::text, title, status, active_context_id::text, created_at, updated_at`,
 		orgID, tenantID, userID, title,
-	).Scan(&c.ID, &c.OrganizationID, &tenant, &c.UserID, &c.Title, &c.Status, &c.CreatedAt, &c.UpdatedAt)
-	if err != nil {
-		return Conversation{}, err
-	}
-	if tenant.Valid && tenant.String != "" {
-		t := tenant.String
-		c.TenantID = &t
-	}
-	return c, nil
+	)
+	return scanConversation(row)
 }
 
 func (s *Store) ListConversations(ctx context.Context, orgID, userID string) ([]Conversation, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id::text, organization_id::text, tenant_id::text, user_id::text, title, status, created_at, updated_at
+SELECT id::text, organization_id::text, tenant_id::text, user_id::text, title, status, active_context_id::text, created_at, updated_at
 FROM chat.conversations
 WHERE organization_id = $1::uuid AND user_id = $2::uuid
 ORDER BY updated_at DESC
@@ -425,12 +450,19 @@ func (s *Store) GetConversation(ctx context.Context, id, orgID, userID string) (
 	if err != nil {
 		return ConversationDetail{}, err
 	}
-	return ConversationDetail{Conversation: c, Turns: turns}, nil
+	detail := ConversationDetail{Conversation: c, Turns: turns}
+	if c.ActiveContextID != nil {
+		snap, err := s.getContext(ctx, *c.ActiveContextID)
+		if err == nil {
+			detail.ActiveContext = &snap
+		}
+	}
+	return detail, nil
 }
 
 func (s *Store) getConversationOwned(ctx context.Context, id, orgID, userID string) (Conversation, error) {
 	row := s.db.QueryRowContext(ctx, `
-SELECT id::text, organization_id::text, tenant_id::text, user_id::text, title, status, created_at, updated_at
+SELECT id::text, organization_id::text, tenant_id::text, user_id::text, title, status, active_context_id::text, created_at, updated_at
 FROM chat.conversations
 WHERE id = $1::uuid AND organization_id = $2::uuid AND user_id = $3::uuid`,
 		id, orgID, userID)
@@ -448,7 +480,8 @@ type scannable interface {
 func scanConversation(row scannable) (Conversation, error) {
 	var c Conversation
 	var tenant sql.NullString
-	err := row.Scan(&c.ID, &c.OrganizationID, &tenant, &c.UserID, &c.Title, &c.Status, &c.CreatedAt, &c.UpdatedAt)
+	var activeCtx sql.NullString
+	err := row.Scan(&c.ID, &c.OrganizationID, &tenant, &c.UserID, &c.Title, &c.Status, &activeCtx, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return Conversation{}, err
 	}
@@ -456,21 +489,25 @@ func scanConversation(row scannable) (Conversation, error) {
 		t := tenant.String
 		c.TenantID = &t
 	}
+	if activeCtx.Valid && activeCtx.String != "" {
+		a := activeCtx.String
+		c.ActiveContextID = &a
+	}
 	return c, nil
 }
 
 func (s *Store) listTurns(ctx context.Context, conversationID string, limit int) ([]Turn, error) {
 	q := `
-SELECT id::text, conversation_id::text, seq, role, content, model, event_id::text, created_at
+SELECT id::text, conversation_id::text, seq, role, content, model, token_estimate, event_id::text, created_at
 FROM chat.turns
 WHERE conversation_id = $1::uuid
 ORDER BY seq ASC`
 	args := []any{conversationID}
 	if limit > 0 {
 		q = `
-SELECT id::text, conversation_id::text, seq, role, content, model, event_id::text, created_at
+SELECT id::text, conversation_id::text, seq, role, content, model, token_estimate, event_id::text, created_at
 FROM (
-  SELECT id, conversation_id, seq, role, content, model, event_id, created_at
+  SELECT id, conversation_id, seq, role, content, model, token_estimate, event_id, created_at
   FROM chat.turns
   WHERE conversation_id = $1::uuid
   ORDER BY seq DESC
@@ -498,7 +535,7 @@ ORDER BY seq ASC`
 func scanTurn(row scannable) (Turn, error) {
 	var t Turn
 	var model sql.NullString
-	err := row.Scan(&t.ID, &t.ConversationID, &t.Seq, &t.Role, &t.Content, &model, &t.EventID, &t.CreatedAt)
+	err := row.Scan(&t.ID, &t.ConversationID, &t.Seq, &t.Role, &t.Content, &model, &t.TokenEstimate, &t.EventID, &t.CreatedAt)
 	if err != nil {
 		return Turn{}, err
 	}
@@ -509,6 +546,27 @@ func scanTurn(row scannable) (Turn, error) {
 	return t, nil
 }
 
+func (s *Store) getContext(ctx context.Context, id string) (ContextSnapshot, error) {
+	var snap ContextSnapshot
+	var model sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+SELECT id::text, conversation_id::text, version, summary_text, covers_through_seq, token_estimate, model, event_id::text, created_at
+FROM chat.contexts WHERE id = $1::uuid`, id,
+	).Scan(&snap.ID, &snap.ConversationID, &snap.Version, &snap.SummaryText, &snap.CoversThroughSeq,
+		&snap.TokenEstimate, &model, &snap.EventID, &snap.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ContextSnapshot{}, errNotFound
+	}
+	if err != nil {
+		return ContextSnapshot{}, err
+	}
+	if model.Valid && model.String != "" {
+		m := model.String
+		snap.Model = &m
+	}
+	return snap, nil
+}
+
 func (s *Store) AppendTurn(ctx context.Context, conversationID, orgID, userID, role, content string, model *string) (Turn, Conversation, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -516,24 +574,19 @@ func (s *Store) AppendTurn(ctx context.Context, conversationID, orgID, userID, r
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var c Conversation
-	var tenant sql.NullString
-	err = tx.QueryRowContext(ctx, `
-SELECT id::text, organization_id::text, tenant_id::text, user_id::text, title, status, created_at, updated_at
+	row := tx.QueryRowContext(ctx, `
+SELECT id::text, organization_id::text, tenant_id::text, user_id::text, title, status, active_context_id::text, created_at, updated_at
 FROM chat.conversations
 WHERE id = $1::uuid AND organization_id = $2::uuid AND user_id = $3::uuid
 FOR UPDATE`,
 		conversationID, orgID, userID,
-	).Scan(&c.ID, &c.OrganizationID, &tenant, &c.UserID, &c.Title, &c.Status, &c.CreatedAt, &c.UpdatedAt)
+	)
+	c, err := scanConversation(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Turn{}, Conversation{}, errNotFound
 	}
 	if err != nil {
 		return Turn{}, Conversation{}, err
-	}
-	if tenant.Valid && tenant.String != "" {
-		t := tenant.String
-		c.TenantID = &t
 	}
 
 	var nextSeq int
@@ -546,6 +599,7 @@ SELECT COALESCE(MAX(seq), 0) + 1 FROM chat.turns WHERE conversation_id = $1::uui
 	}
 
 	eventID := uuid.NewString()
+	tokenEst := EstimateTokens(content)
 	var modelArg any
 	if model != nil && strings.TrimSpace(*model) != "" {
 		modelArg = strings.TrimSpace(*model)
@@ -554,11 +608,11 @@ SELECT COALESCE(MAX(seq), 0) + 1 FROM chat.turns WHERE conversation_id = $1::uui
 	var t Turn
 	var modelOut sql.NullString
 	err = tx.QueryRowContext(ctx, `
-INSERT INTO chat.turns (conversation_id, seq, role, content, model, event_id)
-VALUES ($1::uuid, $2, $3, $4, $5, $6::uuid)
-RETURNING id::text, conversation_id::text, seq, role, content, model, event_id::text, created_at`,
-		conversationID, nextSeq, role, content, modelArg, eventID,
-	).Scan(&t.ID, &t.ConversationID, &t.Seq, &t.Role, &t.Content, &modelOut, &t.EventID, &t.CreatedAt)
+INSERT INTO chat.turns (conversation_id, seq, role, content, model, token_estimate, event_id)
+VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::uuid)
+RETURNING id::text, conversation_id::text, seq, role, content, model, token_estimate, event_id::text, created_at`,
+		conversationID, nextSeq, role, content, modelArg, tokenEst, eventID,
+	).Scan(&t.ID, &t.ConversationID, &t.Seq, &t.Role, &t.Content, &modelOut, &t.TokenEstimate, &t.EventID, &t.CreatedAt)
 	if err != nil {
 		return Turn{}, Conversation{}, err
 	}
@@ -582,18 +636,54 @@ RETURNING updated_at`, conversationID,
 }
 
 func (s *Store) LoadWindowMessages(ctx context.Context, conversationID string) ([]ChatMessage, error) {
-	turns, err := s.listTurns(ctx, conversationID, maxWindowTurns)
+	row := s.db.QueryRowContext(ctx, `
+SELECT id::text, organization_id::text, tenant_id::text, user_id::text, title, status, active_context_id::text, created_at, updated_at
+FROM chat.conversations WHERE id = $1::uuid`, conversationID)
+	c, err := scanConversation(row)
 	if err != nil {
 		return nil, err
 	}
-	msgs := make([]ChatMessage, 0, len(turns)+1)
+
+	msgs := make([]ChatMessage, 0, 16)
 	msgs = append(msgs, ChatMessage{Role: "system", Content: defaultSystem})
-	for _, t := range turns {
+
+	coversThrough := 0
+	if c.ActiveContextID != nil {
+		snap, err := s.getContext(ctx, *c.ActiveContextID)
+		if err == nil && strings.TrimSpace(snap.SummaryText) != "" {
+			coversThrough = snap.CoversThroughSeq
+			msgs = append(msgs, ChatMessage{
+				Role:    "system",
+				Content: "Conversation context summary (compacted earlier turns):\n" + snap.SummaryText,
+			})
+		}
+	}
+
+	// Tail after compaction coverage, capped for safety.
+	q := `
+SELECT id::text, conversation_id::text, seq, role, content, model, token_estimate, event_id::text, created_at
+FROM chat.turns
+WHERE conversation_id = $1::uuid AND seq > $2
+ORDER BY seq ASC
+LIMIT $3`
+	rows, err := s.db.QueryContext(ctx, q, conversationID, coversThrough, maxWindowTurns)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		t, err := scanTurn(rows)
+		if err != nil {
+			return nil, err
+		}
 		role := t.Role
 		if role != "user" && role != "assistant" && role != "system" {
 			role = "user"
 		}
 		msgs = append(msgs, ChatMessage{Role: role, Content: t.Content})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return msgs, nil
 }

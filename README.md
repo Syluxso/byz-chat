@@ -1,12 +1,12 @@
 # byz-chat
 
-Conversation orchestrator for the Byzantine platform. Owns persisted conversations/turns in Postgres, calls the org chat provider (xAI Grok), and emits `turn.created` events to Kafka. Compaction and RAG are separate services (later).
+Conversation orchestrator for the Byzantine platform. Owns persisted conversations/turns/contexts in Postgres, calls the org chat provider (xAI Grok), and emits `turn.created` events to Kafka. Compaction is handled by **byz-compact** (writes `chat.contexts`; chat reads `active_context_id` when building the window).
 
 | Setting | Default |
 |---------|---------|
 | HTTP | `8102` |
 | DB | `postgres://db:db@127.0.0.1:5439/chat` |
-| Kafka topic | `byz.chat.turn` |
+| Kafka topics | `byz.chat.turn`, `byz.chat.conversation` |
 | Model (settings / env default) | `grok-4.5` |
 
 ## Endpoints
@@ -40,6 +40,7 @@ Conversation orchestrator for the Byzantine platform. Owns persisted conversatio
 | `KAFKA_BOOTSTRAP` | `localhost:9092` |
 | `KAFKA_ENABLED` | `true` |
 | `KAFKA_TOPIC_TURNS` | `byz.chat.turn` |
+| `KAFKA_TOPIC_CONVERSATIONS` | `byz.chat.conversation` |
 
 Local DB: `projects/db` compose service `byz-rag-db` on host port **5439** (DB name `chat`).
 
