@@ -21,4 +21,11 @@ Thin conversation control plane for the Byzantine platform.
 | `POST` | `/api/v1/conversations/{id}/runs/{runId}/cancel` | Mark run cancelled |
 | `GET` | `/api/v1/conversations/{id}/events` | SSE: `turn.created`, `run.updated` |
 
-Intelligence / compaction / titles: **byz-agent**.
+Intelligence / compaction / titles / tools: **byz-agent**.
+
+Chat only enqueues runs; it does not call Grok or tools. Agent tools (when configured):
+
+- `fetch_url` → public web via byz-fetch  
+- `search` → org/tenant/user–scoped knowledge base via byz-search (scope from the run, not the model)
+
+Users get tool-backed answers automatically when agent has tools enabled — no extra chat API.
