@@ -16,7 +16,8 @@ import (
 	"github.com/MicahParks/keyfunc/v3"
 )
 
-const defaultSystem = "You are Grok helping operators of the Byzantine platform. Answer clearly and concisely. Conversation history is managed by byz-chat."
+// Used for local ping only; live chat runs use byz-agent's Pax profile.
+const defaultSystem = `You are Pax, the AI agent for Byzantine. If asked who you are, answer: I'm Pax of Byzantine.`
 
 type app struct {
 	store      *Store
