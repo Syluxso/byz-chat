@@ -66,15 +66,17 @@ type Conversation struct {
 }
 
 type Turn struct {
-	ID             string    `json:"id"`
-	ConversationID string    `json:"conversationId"`
-	Seq            int       `json:"seq"`
-	Role           string    `json:"role"`
-	Content        string    `json:"content"`
-	Model          *string   `json:"model,omitempty"`
-	TokenEstimate  int       `json:"tokenEstimate"`
-	EventID        string    `json:"eventId"`
-	CreatedAt      time.Time `json:"createdAt"`
+	ID               string    `json:"id"`
+	ConversationID   string    `json:"conversationId"`
+	Seq              int       `json:"seq"`
+	Role             string    `json:"role"`
+	Content          string    `json:"content"`
+	Model            *string   `json:"model,omitempty"`
+	TokenEstimate    int       `json:"tokenEstimate"`
+	PromptTokens     int       `json:"promptTokens,omitempty"`
+	CompletionTokens int       `json:"completionTokens,omitempty"`
+	EventID          string    `json:"eventId"`
+	CreatedAt        time.Time `json:"createdAt"`
 }
 
 type ContextSnapshot struct {
@@ -191,6 +193,10 @@ ALTER TABLE chat.conversations
     ADD COLUMN IF NOT EXISTS active_context_id UUID NULL REFERENCES chat.contexts(id) ON DELETE SET NULL;
 ALTER TABLE chat.turns
     ADD COLUMN IF NOT EXISTS token_estimate INT NOT NULL DEFAULT 0;
+ALTER TABLE chat.turns
+    ADD COLUMN IF NOT EXISTS prompt_tokens INT NOT NULL DEFAULT 0;
+ALTER TABLE chat.turns
+    ADD COLUMN IF NOT EXISTS completion_tokens INT NOT NULL DEFAULT 0;
 `)
 	if err != nil {
 		return err
@@ -501,16 +507,18 @@ func scanConversation(row scannable) (Conversation, error) {
 
 func (s *Store) listTurns(ctx context.Context, conversationID string, limit int) ([]Turn, error) {
 	q := `
-SELECT id::text, conversation_id::text, seq, role, content, model, token_estimate, event_id::text, created_at
+SELECT id::text, conversation_id::text, seq, role, content, model, token_estimate,
+  COALESCE(prompt_tokens, 0), COALESCE(completion_tokens, 0), event_id::text, created_at
 FROM chat.turns
 WHERE conversation_id = $1::uuid
 ORDER BY seq ASC`
 	args := []any{conversationID}
 	if limit > 0 {
 		q = `
-SELECT id::text, conversation_id::text, seq, role, content, model, token_estimate, event_id::text, created_at
+SELECT id::text, conversation_id::text, seq, role, content, model, token_estimate,
+  COALESCE(prompt_tokens, 0), COALESCE(completion_tokens, 0), event_id::text, created_at
 FROM (
-  SELECT id, conversation_id, seq, role, content, model, token_estimate, event_id, created_at
+  SELECT id, conversation_id, seq, role, content, model, token_estimate, prompt_tokens, completion_tokens, event_id, created_at
   FROM chat.turns
   WHERE conversation_id = $1::uuid
   ORDER BY seq DESC
@@ -538,7 +546,8 @@ ORDER BY seq ASC`
 func scanTurn(row scannable) (Turn, error) {
 	var t Turn
 	var model sql.NullString
-	err := row.Scan(&t.ID, &t.ConversationID, &t.Seq, &t.Role, &t.Content, &model, &t.TokenEstimate, &t.EventID, &t.CreatedAt)
+	err := row.Scan(&t.ID, &t.ConversationID, &t.Seq, &t.Role, &t.Content, &model, &t.TokenEstimate,
+		&t.PromptTokens, &t.CompletionTokens, &t.EventID, &t.CreatedAt)
 	if err != nil {
 		return Turn{}, err
 	}

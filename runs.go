@@ -10,23 +10,26 @@ import (
 )
 
 type Run struct {
-	ID             string          `json:"id"`
-	ConversationID string          `json:"conversationId"`
-	UserTurnID     *string         `json:"userTurnId,omitempty"`
-	OrganizationID string          `json:"organizationId"`
-	TenantID       *string         `json:"tenantId,omitempty"`
-	UserID         string          `json:"userId"`
-	Source         string          `json:"source"`
-	Profile        string          `json:"profile"`
-	Status         string          `json:"status"`
-	ErrorText      *string         `json:"errorText,omitempty"`
-	MaxSteps       int             `json:"maxSteps"`
-	Policy         json.RawMessage `json:"policy,omitempty"`
-	ClaimedAt      *time.Time      `json:"claimedAt,omitempty"`
-	StartedAt      *time.Time      `json:"startedAt,omitempty"`
-	CompletedAt    *time.Time      `json:"completedAt,omitempty"`
-	CreatedAt      time.Time       `json:"createdAt"`
-	UpdatedAt      time.Time       `json:"updatedAt"`
+	ID               string          `json:"id"`
+	ConversationID   string          `json:"conversationId"`
+	UserTurnID       *string         `json:"userTurnId,omitempty"`
+	OrganizationID   string          `json:"organizationId"`
+	TenantID         *string         `json:"tenantId,omitempty"`
+	UserID           string          `json:"userId"`
+	Source           string          `json:"source"`
+	Profile          string          `json:"profile"`
+	Status           string          `json:"status"`
+	ErrorText        *string         `json:"errorText,omitempty"`
+	MaxSteps         int             `json:"maxSteps"`
+	Policy           json.RawMessage `json:"policy,omitempty"`
+	PromptTokens     int             `json:"promptTokens,omitempty"`
+	CompletionTokens int             `json:"completionTokens,omitempty"`
+	TotalTokens      int             `json:"totalTokens,omitempty"`
+	ClaimedAt        *time.Time      `json:"claimedAt,omitempty"`
+	StartedAt        *time.Time      `json:"startedAt,omitempty"`
+	CompletedAt      *time.Time      `json:"completedAt,omitempty"`
+	CreatedAt        time.Time       `json:"createdAt"`
+	UpdatedAt        time.Time       `json:"updatedAt"`
 }
 
 func (s *Store) migrateRuns(ctx context.Context) error {
@@ -63,6 +66,9 @@ CREATE TABLE IF NOT EXISTS chat.run_steps (
     UNIQUE (run_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_chat_run_steps_run ON chat.run_steps(run_id, seq);
+ALTER TABLE chat.runs ADD COLUMN IF NOT EXISTS prompt_tokens INT NOT NULL DEFAULT 0;
+ALTER TABLE chat.runs ADD COLUMN IF NOT EXISTS completion_tokens INT NOT NULL DEFAULT 0;
+ALTER TABLE chat.runs ADD COLUMN IF NOT EXISTS total_tokens INT NOT NULL DEFAULT 0;
 `)
 	return err
 }
@@ -89,7 +95,9 @@ INSERT INTO chat.runs (
   $6, $7, 'queued', $8, '{}'::jsonb
 )
 RETURNING id::text, conversation_id::text, user_turn_id::text, organization_id::text, tenant_id::text, user_id::text,
-  source, profile, status, error_text, max_steps, policy_json, claimed_at, started_at, completed_at, created_at, updated_at`,
+  source, profile, status, error_text, max_steps, policy_json,
+  COALESCE(prompt_tokens,0), COALESCE(completion_tokens,0), COALESCE(total_tokens,0),
+  claimed_at, started_at, completed_at, created_at, updated_at`,
 		conversationID, userTurnID, orgID, tenantID, userID, source, profile, maxSteps,
 	)
 	return scanRun(row)
@@ -98,7 +106,9 @@ RETURNING id::text, conversation_id::text, user_turn_id::text, organization_id::
 func (s *Store) GetRun(ctx context.Context, runID string) (Run, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id::text, conversation_id::text, user_turn_id::text, organization_id::text, tenant_id::text, user_id::text,
-  source, profile, status, error_text, max_steps, policy_json, claimed_at, started_at, completed_at, created_at, updated_at
+  source, profile, status, error_text, max_steps, policy_json,
+  COALESCE(prompt_tokens,0), COALESCE(completion_tokens,0), COALESCE(total_tokens,0),
+  claimed_at, started_at, completed_at, created_at, updated_at
 FROM chat.runs WHERE id = $1::uuid`, runID)
 	r, err := scanRun(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -117,7 +127,9 @@ WHERE id = $1::uuid
   AND user_id = $3::uuid
   AND status IN ('queued', 'running')
 RETURNING id::text, conversation_id::text, user_turn_id::text, organization_id::text, tenant_id::text, user_id::text,
-  source, profile, status, error_text, max_steps, policy_json, claimed_at, started_at, completed_at, created_at, updated_at`,
+  source, profile, status, error_text, max_steps, policy_json,
+  COALESCE(prompt_tokens,0), COALESCE(completion_tokens,0), COALESCE(total_tokens,0),
+  claimed_at, started_at, completed_at, created_at, updated_at`,
 		runID, orgID, userID,
 	)
 	r, err := scanRun(row)
@@ -138,7 +150,9 @@ RETURNING id::text, conversation_id::text, user_turn_id::text, organization_id::
 func (s *Store) LatestRunForConversation(ctx context.Context, conversationID string) (Run, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id::text, conversation_id::text, user_turn_id::text, organization_id::text, tenant_id::text, user_id::text,
-  source, profile, status, error_text, max_steps, policy_json, claimed_at, started_at, completed_at, created_at, updated_at
+  source, profile, status, error_text, max_steps, policy_json,
+  COALESCE(prompt_tokens,0), COALESCE(completion_tokens,0), COALESCE(total_tokens,0),
+  claimed_at, started_at, completed_at, created_at, updated_at
 FROM chat.runs
 WHERE conversation_id = $1::uuid
 ORDER BY created_at DESC
@@ -152,7 +166,8 @@ LIMIT 1`, conversationID)
 
 func (s *Store) ListTurnsAfterSeq(ctx context.Context, conversationID string, afterSeq int) ([]Turn, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id::text, conversation_id::text, seq, role, content, model, token_estimate, event_id::text, created_at
+SELECT id::text, conversation_id::text, seq, role, content, model, token_estimate,
+  COALESCE(prompt_tokens, 0), COALESCE(completion_tokens, 0), event_id::text, created_at
 FROM chat.turns
 WHERE conversation_id = $1::uuid AND seq > $2
 ORDER BY seq ASC`, conversationID, afterSeq)
@@ -179,6 +194,7 @@ func scanRun(row scannable) (Run, error) {
 	err := row.Scan(
 		&r.ID, &r.ConversationID, &userTurn, &r.OrganizationID, &tenant, &r.UserID,
 		&r.Source, &r.Profile, &r.Status, &errText, &r.MaxSteps, &policy,
+		&r.PromptTokens, &r.CompletionTokens, &r.TotalTokens,
 		&claimed, &started, &completed, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
